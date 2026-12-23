@@ -1,244 +1,121 @@
-import pandas as pd
-import numpy as np
+"""Synthetic transactions with fraud that overlaps legitimate behaviour.
+
+Real customers also travel, change phones, shop from public networks and make large
+purchases, so no single column separates the classes. Everything here is invented.
+"""
 from datetime import datetime, timedelta
-import os
-import random
 
-def generate_transaction_data(num_users=1000, num_transactions=10000, fraud_percentage=0.05):
-    """
-    Generate synthetic transaction data with fraud patterns
-    
-    Parameters:
-    num_users: Number of unique users
-    num_transactions: Number of transactions to generate
-    fraud_percentage: Percentage of transactions that are fraudulent
-    """
-    # Create user data
-    user_ids = [f"U{i:06d}" for i in range(1, num_users + 1)]
-    
-    # User profiles for more realistic patterns
-    user_profiles = {
-        user_id: {
-            "age": random.randint(18, 80),
-            "typical_amount": random.uniform(10, 500),
-            "amount_std": random.uniform(5, 100),
-            "typical_merchant_categories": random.sample(
-                ["grocery", "restaurant", "retail", "electronics", "travel", 
-                 "gas", "utilities", "healthcare", "entertainment", "subscription"], 
-                random.randint(3, 6)
-            ),
-            "country": random.choice(["US", "CA", "UK", "FR", "DE", "AU", "JP"])
-        } for user_id in user_ids
-    }
-    
-    # Create timestamp range (last 90 days)
-    end_date = datetime.now()
-    start_date = end_date - timedelta(days=90)
-    
-    # Generate transaction data
-    transactions = []
-    
-    # Normal transactions
-    num_normal = int(num_transactions * (1 - fraud_percentage))
-    normal_user_ids = np.random.choice(user_ids, num_normal)
-    
-    for i in range(num_normal):
-        user_id = normal_user_ids[i]
-        profile = user_profiles[user_id]
-        
-        # Generate timestamp
-        timestamp = start_date + (end_date - start_date) * random.random()
-        
-        # Generate merchant category
-        merchant_category = random.choice(profile["typical_merchant_categories"])
-        
-        # Generate amount based on user profile
-        amount = max(0.01, np.random.normal(
-            profile["typical_amount"], 
-            profile["amount_std"]
-        ))
-        
-        # Generate location consistent with user
-        country = profile["country"]
-        
-        # Device and IP info
-        device_id = f"DEV{user_id[1:]}"
-        ip_address = f"192.168.{random.randint(0, 255)}.{random.randint(1, 254)}"
-        
-        # Normal transactions
-        transactions.append({
-            "transaction_id": f"T{i:08d}",
-            "user_id": user_id,
-            "timestamp": timestamp,
-            "amount": round(amount, 2),
-            "merchant_category": merchant_category,
-            "country": country,
-            "device_id": device_id,
-            "ip_address": ip_address,
-            "is_fraud": 0
-        })
-    
-    # Fraudulent transactions
-    num_fraud = int(num_transactions * fraud_percentage)
-    
-    # Different fraud patterns
-    fraud_patterns = [
-        "unusual_amount",
-        "unusual_location",
-        "unusual_merchant",
-        "unusual_device",
-        "unusual_frequency"
-    ]
-    
-    for i in range(num_fraud):
-        # Select random user
-        user_id = random.choice(user_ids)
-        profile = user_profiles[user_id]
-        
-        # Generate timestamp
-        timestamp = start_date + (end_date - start_date) * random.random()
-        
-        # Select fraud pattern
-        pattern = random.choice(fraud_patterns)
-        
-        if pattern == "unusual_amount":
-            # Much higher amount than usual
-            amount = profile["typical_amount"] * random.uniform(5, 20)
-            merchant_category = random.choice(profile["typical_merchant_categories"])
-            country = profile["country"]
-            device_id = f"DEV{user_id[1:]}"
-            
-        elif pattern == "unusual_location":
-            # Transaction from unusual country
-            amount = random.uniform(50, 5000)
-            merchant_category = random.choice([
-                "travel", "hotel", "casino", "jewelry", "atm_withdrawal"
-            ])
-            countries = ["RU", "NG", "BR", "CN", "ID", "UA"]
-            country = random.choice([c for c in countries if c != profile["country"]])
-            device_id = f"DEV{user_id[1:]}"
-            
-        elif pattern == "unusual_merchant":
-            # Unusual merchant category
-            amount = random.uniform(100, 2000)
-            merchant_category = random.choice([
-                "gambling", "crypto", "money_transfer", "jewelry", "electronics"
-            ])
-            country = profile["country"]
-            device_id = f"DEV{user_id[1:]}"
-            
-        elif pattern == "unusual_device":
-            # New device
-            amount = random.uniform(50, 500)
-            merchant_category = random.choice([
-                "electronics", "subscription", "gaming", "digital_goods"
-            ])
-            country = profile["country"]
-            device_id = f"NEW{random.randint(10000, 99999)}"
-            
-        else:  # unusual_frequency
-            # Multiple transactions in short time
-            amount = random.uniform(10, 200)
-            merchant_category = random.choice([
-                "retail", "restaurant", "gas", "atm_withdrawal"
-            ])
-            country = profile["country"]
-            device_id = f"DEV{user_id[1:]}"
-        
-        # IP address - for fraud sometimes different
-        if random.random() < 0.7:  # 70% chance of suspicious IP
-            ip_address = f"{random.randint(1, 255)}.{random.randint(1, 255)}.{random.randint(0, 255)}.{random.randint(1, 254)}"
-        else:
-            ip_address = f"192.168.{random.randint(0, 255)}.{random.randint(1, 254)}"
-        
-        transactions.append({
-            "transaction_id": f"T{num_normal+i:08d}",
-            "user_id": user_id,
-            "timestamp": timestamp,
-            "amount": round(amount, 2),
-            "merchant_category": merchant_category,
-            "country": country,
-            "device_id": device_id,
-            "ip_address": ip_address,
-            "is_fraud": 1
-        })
-    
-    # Convert to dataframe and sort by timestamp
-    df = pd.DataFrame(transactions)
-    df = df.sort_values("timestamp")
-    df["timestamp"] = df["timestamp"].dt.strftime("%Y-%m-%d %H:%M:%S")
-    
-    return df
+import numpy as np
+import pandas as pd
 
-def generate_user_data(transaction_df):
-    """Generate user profile data based on transactions"""
-    user_ids = transaction_df["user_id"].unique()
-    
+HOME_COUNTRIES = ["US", "CA", "UK", "FR", "DE", "AU", "JP"]
+OTHER_COUNTRIES = ["BR", "CN", "ID", "RU", "NG", "UA"]
+CATEGORIES = ["grocery", "restaurant", "retail", "electronics", "travel", "gas", "utilities",
+              "healthcare", "entertainment", "subscription"]
+RISKY_CATEGORIES = ["gambling", "crypto", "money_transfer", "jewelry"]
+# Fixed so that the same seed always gives the same dataset.
+END = datetime(2025, 6, 30)
+DAYS = 90
+
+
+def generate(num_users=1000, num_transactions=20000, fraud_rate=0.025, seed=7):
+    """Return (transactions, users) DataFrames."""
+    rng = np.random.default_rng(seed)
+    pick = lambda options: str(rng.choice(options))
+    chance = lambda p: bool(rng.random() < p)
+    device = lambda: f"DEV{rng.integers(10**8, 10**9)}"
+
     users = []
-    for user_id in user_ids:
-        user_transactions = transaction_df[transaction_df["user_id"] == user_id]
-        
-        # Get the most common country
-        if len(user_transactions) > 0:
-            most_common_country = user_transactions["country"].mode()[0]
-        else:
-            most_common_country = "US"
-        
+    for i in range(num_users):
         users.append({
-            "user_id": user_id,
-            "account_age_days": random.randint(30, 3650),  # 1 month to 10 years
-            "country_of_residence": most_common_country,
-            "num_payment_methods": random.randint(1, 5),
-            "account_type": random.choice(["standard", "premium", "business"]),
-            "has_verified_email": random.random() < 0.95,  # 95% have verified email
-            "has_verified_phone": random.random() < 0.85,  # 85% have verified phone
-            "risk_score": round(random.uniform(0, 100), 2)
+            "user_id": f"U{i + 1:06d}",
+            "country_of_residence": pick(HOME_COUNTRIES),
+            "account_age_days": int(rng.integers(30, 3650)),
+            "account_type": pick(["standard", "premium", "business"]),
+            "typical": float(rng.lognormal(4.3, 0.7)),
+            "categories": rng.choice(CATEGORIES, rng.integers(3, 7), replace=False),
+            "devices": [device() for _ in range(rng.integers(1, 3))],
         })
-    
-    return pd.DataFrame(users)
 
-def generate_merchant_data(transaction_df):
-    """Generate merchant data based on transactions"""
-    # Get unique combinations of merchant category and country
-    merchant_combos = transaction_df[["merchant_category", "country"]].drop_duplicates().reset_index(drop=True)
-    
-    merchants = []
-    for idx, row in merchant_combos.iterrows():
-        merchant_id = f"M{idx:06d}"
-        
-        merchants.append({
-            "merchant_id": merchant_id,
-            "merchant_name": f"{row['merchant_category'].title()} {random.choice(['Store', 'Shop', 'Mart', 'Market', 'Place'])}{random.randint(1, 999)}",
-            "merchant_category": row["merchant_category"],
-            "country": row["country"],
-            "average_transaction_amount": round(random.uniform(10, 500), 2),
-            "merchant_risk_score": round(random.uniform(0, 100), 2)
+    rows = []
+
+    def add(user, when, amount, category, country, device_id, public_ip, is_fraud):
+        prefix = f"{rng.integers(11, 224)}.{rng.integers(0, 256)}" if public_ip else "192.168"
+        rows.append({
+            "user_id": user["user_id"], "timestamp": when,
+            "amount": round(max(0.5, float(amount)), 2), "merchant_category": category,
+            "country": country, "device_id": device_id,
+            "ip_address": f"{prefix}.{rng.integers(0, 256)}.{rng.integers(1, 255)}",
+            "is_fraud": int(is_fraud),
         })
-    
-    return pd.DataFrame(merchants)
 
-def main():
-    print("Generating synthetic transaction data...")
-    transaction_data = generate_transaction_data(num_users=1000, num_transactions=10000)
-    
-    print("Generating user profiles...")
-    user_data = generate_user_data(transaction_data)
-    
-    print("Generating merchant data...")
-    merchant_data = generate_merchant_data(transaction_data)
-    
-    # Create data directory if it doesn't exist
-    os.makedirs("data", exist_ok=True)
-    
-    # Save to CSV files
-    transaction_data.to_csv("data/transactions.csv", index=False)
-    user_data.to_csv("data/users.csv", index=False)
-    merchant_data.to_csv("data/merchants.csv", index=False)
-    
-    print(f"Generated {len(transaction_data)} transactions")
-    print(f"Generated {len(user_data)} user profiles")
-    print(f"Generated {len(merchant_data)} merchants")
-    print("Data saved to 'data/' directory")
+    def random_time():
+        return END - timedelta(seconds=float(rng.random()) * DAYS * 86400)
 
-if __name__ == "__main__":
-    main() 
+    def legit(user, when):
+        amount = user["typical"] * rng.lognormal(0, 0.45)
+        if chance(0.02):
+            amount *= rng.uniform(4, 10)
+        category = pick(user["categories"])
+        if chance(0.08):
+            category = pick(CATEGORIES + RISKY_CATEGORIES)
+        country = user["country_of_residence"]
+        if chance(0.04):
+            country = pick(HOME_COUNTRIES + OTHER_COUNTRIES)
+        if chance(0.02):
+            user["devices"].append(device())
+            device_id = user["devices"][-1]
+        else:
+            device_id = pick(user["devices"])
+        add(user, when, amount, category, country, device_id, chance(0.2), False)
+
+    num_fraud = int(num_transactions * fraud_rate)
+    num_legit = num_transactions - num_fraud
+    made = 0
+    while made < num_legit:
+        user = users[rng.integers(num_users)]
+        when = random_time()
+        # A shopping spree: several purchases close together, all genuine.
+        size = int(rng.integers(3, 6)) if chance(0.01) else 1
+        for _ in range(min(size, num_legit - made)):
+            legit(user, when)
+            when += timedelta(minutes=float(rng.uniform(2, 20)))
+            made += 1
+
+    made = 0
+    while made < num_fraud:
+        user = users[rng.integers(num_users)]
+        when, home = random_time(), user["country_of_residence"]
+        scenario = pick(["takeover", "card_testing", "abroad", "cash_out", "low_and_slow"])
+        if scenario == "takeover":
+            add(user, when, user["typical"] * rng.uniform(2, 10),
+                pick(RISKY_CATEGORIES + ["electronics"]), home,
+                device() if chance(0.75) else pick(user["devices"]), chance(0.8), True)
+        elif scenario == "card_testing":
+            fake = device() if chance(0.6) else pick(user["devices"])
+            for _ in range(min(int(rng.integers(3, 7)), num_fraud - made - 1)):
+                add(user, when, rng.uniform(1, 25), pick(["subscription", "entertainment", "retail"]),
+                    home, fake, chance(0.7), True)
+                when += timedelta(minutes=float(rng.uniform(1, 9)))
+                made += 1
+            add(user, when, user["typical"] * rng.uniform(1.5, 6), pick(["electronics", "retail"]),
+                home, fake, chance(0.7), True)
+        elif scenario == "abroad":
+            add(user, when, user["typical"] * rng.uniform(1.5, 8),
+                pick(["travel", "jewelry", "retail", "electronics"]), pick(OTHER_COUNTRIES),
+                pick(user["devices"]) if chance(0.5) else device(), chance(0.7), True)
+        elif scenario == "cash_out":
+            add(user, when, user["typical"] * rng.uniform(4, 15), pick(RISKY_CATEGORIES),
+                home, pick(user["devices"]), chance(0.4), True)
+        else:
+            add(user, when, user["typical"] * rng.uniform(0.8, 3),
+                pick(list(user["categories"]) + RISKY_CATEGORIES), home,
+                pick(user["devices"]), chance(0.5), True)
+        made += 1
+
+    tx = pd.DataFrame(rows).sort_values("timestamp", kind="stable").reset_index(drop=True)
+    tx["timestamp"] = tx["timestamp"].dt.strftime("%Y-%m-%d %H:%M:%S")
+    # IDs are assigned after sorting so that they carry no information about the label.
+    tx.insert(0, "transaction_id", [f"T{i:08d}" for i in range(len(tx))])
+    columns = ["user_id", "country_of_residence", "account_age_days", "account_type"]
+    return tx, pd.DataFrame(users)[columns]

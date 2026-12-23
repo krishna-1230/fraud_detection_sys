@@ -1,354 +1,233 @@
+"""Queries, analyst actions and charts behind the dashboard."""
 import pandas as pd
-import numpy as np
-import sqlite3
 import plotly.express as px
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
-import os
-import sys
-from pathlib import Path
 
-# Add project root to path
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from models import explain, fraud_detector
+from models.features import FEATURES, LABELS
+from rules.rules_engine import load_rules, precision_recall, rule_mask, load_features
+from utils import db
 
-def connect_db():
-    """Connect to SQLite database"""
-    conn = sqlite3.connect("db/fraud_detection.db")
-    return conn
+ALERT_STATUSES = ["open", "in_progress", "closed"]
+RESOLUTIONS = ["confirmed_fraud", "false_positive"]
+BLUE, RED = "#2a78d6", "#d9480f"
+GROUPS = {
+    "country": "t.country",
+    "merchant_category": "t.merchant_category",
+    "amount": "CASE WHEN t.amount < 50 THEN '1. under 50' WHEN t.amount < 200 THEN '2. 50-199' "
+              "WHEN t.amount < 500 THEN '3. 200-499' WHEN t.amount < 1000 THEN '4. 500-999' "
+              "ELSE '5. 1000 and over' END",
+    "time": "substr(t.timestamp, 1, 10)",
+}
 
-def execute_query(query, params=None):
-    """Execute SQL query and return results as pandas DataFrame"""
-    conn = connect_db()
-    
-    if params:
-        df = pd.read_sql_query(query, conn, params=params)
-    else:
-        df = pd.read_sql_query(query, conn)
-        
-    conn.close()
-    return df
 
-def get_transaction_details(transaction_id):
-    """Get detailed information about a transaction"""
-    query = """
-    SELECT 
-        t.transaction_id, t.user_id, t.timestamp, t.amount, 
-        t.merchant_category, t.country, t.device_id, t.ip_address,
-        t.is_fraud, t.ml_score, t.rule_score, t.final_risk_score, 
-        t.reviewed, t.review_notes,
-        u.account_age_days, u.country_of_residence, u.num_payment_methods,
-        u.account_type, u.has_verified_email, u.has_verified_phone, u.risk_score
-    FROM transactions t
-    JOIN users u ON t.user_id = u.user_id
-    WHERE t.transaction_id = ?
-    """
-    
-    df = execute_query(query, (transaction_id,))
-    
-    if len(df) == 0:
+def get_summary():
+    row = db.query_df(
+        "SELECT COUNT(*) total, SUM(is_fraud) fraud, AVG(amount) average_amount, "
+        "SUM(reviewed) reviewed, "
+        "(SELECT COUNT(*) FROM alerts) alerts, "
+        "(SELECT COUNT(*) FROM alerts WHERE status != 'closed') open_alerts "
+        "FROM transactions").iloc[0]
+    return row.to_dict()
+
+
+def search_transactions(transaction_id=None, user_id=None, risk_range=(0, 1),
+                        include_reviewed=False, limit=100):
+    sql = ("SELECT transaction_id, user_id, timestamp, amount, merchant_category, country, "
+           "final_risk_score, is_fraud, reviewed FROM transactions WHERE 1=1")
+    params = {}
+    if transaction_id:
+        sql += " AND transaction_id LIKE :tid"
+        params["tid"] = f"%{transaction_id.strip()}%"
+    if user_id:
+        sql += " AND user_id LIKE :uid"
+        params["uid"] = f"%{user_id.strip()}%"
+    if risk_range:
+        sql += " AND final_risk_score BETWEEN :low AND :high"
+        params["low"], params["high"] = risk_range
+    if not include_reviewed:
+        sql += " AND reviewed = 0"
+    sql += f" ORDER BY final_risk_score DESC, timestamp DESC LIMIT {int(limit)}"
+    return db.query_df(sql, params)
+
+
+def search_alerts(status="open", rule_id="all", min_risk=0, limit=100):
+    sql = ("SELECT a.alert_id, a.transaction_id, a.risk_score, a.status, a.resolution, t.amount, "
+           "t.merchant_category, t.country, t.timestamp, "
+           "(SELECT group_concat(r.name, ', ') FROM rule_hits h JOIN rules r USING (rule_id) "
+           " WHERE h.transaction_id = a.transaction_id) AS rules "
+           "FROM alerts a JOIN transactions t USING (transaction_id) WHERE 1=1")
+    params = {}
+    if status and status != "all":
+        sql += " AND a.status = :status"
+        params["status"] = status
+    if rule_id and rule_id != "all":
+        sql += (" AND EXISTS (SELECT 1 FROM rule_hits h WHERE h.transaction_id = a.transaction_id "
+                "AND h.rule_id = :rule)")
+        params["rule"] = int(rule_id)
+    if min_risk:
+        sql += " AND a.risk_score >= :min"
+        params["min"] = float(min_risk)
+    sql += f" ORDER BY a.risk_score DESC, a.alert_id LIMIT {int(limit)}"
+    return db.query_df(sql, params)
+
+
+def get_transaction(transaction_id):
+    """Transaction, user, fired rules, alert and recent history; None if unknown."""
+    df = db.query_df(
+        "SELECT t.*, u.account_age_days, u.country_of_residence, u.account_type "
+        "FROM transactions t JOIN users u USING (user_id) WHERE transaction_id = ?",
+        (transaction_id,))
+    if df.empty:
         return None
-    
-    # Convert to dictionary
-    details = df.iloc[0].to_dict()
-    
-    # Get user transaction history
-    user_id = details['user_id']
-    history_query = """
-    SELECT transaction_id, timestamp, amount, merchant_category, 
-           country, is_fraud, final_risk_score
-    FROM transactions
-    WHERE user_id = ?
-    ORDER BY timestamp DESC
-    LIMIT 10
-    """
-    
-    history = execute_query(history_query, (user_id,))
-    details['user_history'] = history.to_dict('records')
-    
-    # Get related alerts
-    alerts_query = """
-    SELECT a.alert_id, r.name as rule_name, r.description, a.created_at, 
-           a.risk_score, a.status, a.resolution
-    FROM alerts a
-    JOIN rules r ON a.rule_id = r.rule_id
-    WHERE a.transaction_id = ?
-    ORDER BY a.risk_score DESC
-    """
-    
-    alerts = execute_query(alerts_query, (transaction_id,))
-    details['alerts'] = alerts.to_dict('records')
-    
+    details = df.astype(object).where(df.notna(), None).iloc[0].to_dict()
+    details["rules"] = db.query_df(
+        "SELECT r.name, r.description, r.risk_weight FROM rule_hits h JOIN rules r USING (rule_id) "
+        "WHERE h.transaction_id = ? ORDER BY r.risk_weight DESC", (transaction_id,)).to_dict("records")
+    alert = db.query_df("SELECT * FROM alerts WHERE transaction_id = ?", (transaction_id,))
+    details["alert"] = None if alert.empty else alert.astype(object).where(
+        alert.notna(), None).iloc[0].to_dict()
+    # Only what had already happened, matching what the features could see.
+    details["history"] = db.query_df(
+        "SELECT transaction_id, timestamp, amount, merchant_category, country, final_risk_score "
+        "FROM transactions WHERE user_id = ? AND timestamp <= ? AND transaction_id != ? "
+        "ORDER BY timestamp DESC LIMIT 10",
+        (details["user_id"], details["timestamp"], transaction_id)).to_dict("records")
     return details
 
-def get_transaction_summary():
-    """Get summary statistics about transactions"""
-    # Total transactions
-    total_query = "SELECT COUNT(*) as total FROM transactions"
-    total = execute_query(total_query).iloc[0]['total']
-    
-    # Fraud transactions
-    fraud_query = "SELECT COUNT(*) as fraud FROM transactions WHERE is_fraud = 1"
-    fraud = execute_query(fraud_query).iloc[0]['fraud']
-    
-    # High risk transactions
-    high_risk_query = """
-    SELECT COUNT(*) as high_risk 
-    FROM transactions 
-    WHERE final_risk_score >= 0.7 OR is_fraud = 1
-    """
-    high_risk = execute_query(high_risk_query).iloc[0]['high_risk']
-    
-    # Alerts
-    alerts_query = "SELECT COUNT(*) as alerts FROM alerts"
-    alerts = execute_query(alerts_query).iloc[0]['alerts']
-    
-    # Average transaction amount
-    avg_amount_query = "SELECT AVG(amount) as avg_amount FROM transactions"
-    avg_amount = execute_query(avg_amount_query).iloc[0]['avg_amount']
-    
-    # Top merchant categories
-    merchant_query = """
-    SELECT merchant_category, COUNT(*) as count
-    FROM transactions
-    GROUP BY merchant_category
-    ORDER BY count DESC
-    LIMIT 5
-    """
-    top_merchants = execute_query(merchant_query)
-    
-    # Top countries
-    country_query = """
-    SELECT country, COUNT(*) as count
-    FROM transactions
-    GROUP BY country
-    ORDER BY count DESC
-    LIMIT 5
-    """
-    top_countries = execute_query(country_query)
-    
-    return {
-        'total_transactions': total,
-        'fraud_transactions': fraud,
-        'fraud_percentage': (fraud / total) * 100 if total > 0 else 0,
-        'high_risk_transactions': high_risk,
-        'high_risk_percentage': (high_risk / total) * 100 if total > 0 else 0,
-        'total_alerts': alerts,
-        'average_amount': avg_amount,
-        'top_merchants': top_merchants.to_dict('records'),
-        'top_countries': top_countries.to_dict('records')
-    }
 
-def get_user_summary(user_id):
-    """Get summary information about a user"""
-    # User details
-    user_query = """
-    SELECT * FROM users WHERE user_id = ?
-    """
-    user_details = execute_query(user_query, (user_id,))
-    
-    if len(user_details) == 0:
+def get_alert(alert_id):
+    df = db.query_df("SELECT * FROM alerts WHERE alert_id = ?", (int(alert_id),))
+    return None if df.empty else df.astype(object).where(df.notna(), None).iloc[0].to_dict()
+
+
+def explain_transaction(transaction_id):
+    """Model contributions for one transaction, largest first."""
+    model = fraud_detector.load()
+    row = db.query_df("SELECT * FROM features WHERE transaction_id = ?", (transaction_id,))
+    if row.empty:
         return None
-    
-    # User transactions
-    transactions_query = """
-    SELECT COUNT(*) as total_transactions,
-           SUM(CASE WHEN is_fraud = 1 THEN 1 ELSE 0 END) as fraud_transactions,
-           AVG(amount) as avg_amount,
-           MAX(amount) as max_amount,
-           MIN(amount) as min_amount,
-           COUNT(DISTINCT country) as unique_countries,
-           COUNT(DISTINCT merchant_category) as unique_merchant_categories
-    FROM transactions
-    WHERE user_id = ?
-    """
-    
-    tx_summary = execute_query(transactions_query, (user_id,))
-    
-    # Combine results
-    result = user_details.iloc[0].to_dict()
-    result.update(tx_summary.iloc[0].to_dict())
-    
-    # Get transaction history
-    history_query = """
-    SELECT transaction_id, timestamp, amount, merchant_category, country, 
-           is_fraud, final_risk_score
-    FROM transactions
-    WHERE user_id = ?
-    ORDER BY timestamp DESC
-    """
-    
-    history = execute_query(history_query, (user_id,))
-    result['transaction_history'] = history.to_dict('records')
-    
-    return result
+    x = model.encode(row)[0]
+    base, contributions = explain.shapley_values(model.log_odds, x, model.background)
+    items = [{"feature": f, "label": LABELS[f], "value": row.iloc[0][f], "contribution": float(c)}
+             for f, c in zip(FEATURES, contributions)]
+    items.sort(key=lambda item: -abs(item["contribution"]))
+    log_odds = float(model.log_odds(x[None, :])[0])
+    return {"base": float(base), "log_odds": log_odds, "items": items}
 
-def create_fraud_trend_chart():
-    """Create a chart showing fraud trends over time"""
-    query = """
-    SELECT 
-        SUBSTR(timestamp, 1, 10) as date,
-        COUNT(*) as total_transactions,
-        SUM(CASE WHEN is_fraud = 1 THEN 1 ELSE 0 END) as fraud_transactions,
-        AVG(final_risk_score) as avg_risk_score
-    FROM transactions
-    GROUP BY SUBSTR(timestamp, 1, 10)
-    ORDER BY date
-    """
-    
-    df = execute_query(query)
-    
-    # Calculate fraud percentage
-    df['fraud_percentage'] = (df['fraud_transactions'] / df['total_transactions']) * 100
-    
-    # Create figure with secondary y-axis
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-    
-    # Add traces
-    fig.add_trace(
-        go.Scatter(x=df['date'], y=df['total_transactions'], 
-                   name="Total Transactions", line=dict(color='blue')),
-        secondary_y=False,
-    )
-    
-    fig.add_trace(
-        go.Scatter(x=df['date'], y=df['fraud_transactions'], 
-                   name="Fraud Transactions", line=dict(color='red')),
-        secondary_y=False,
-    )
-    
-    fig.add_trace(
-        go.Scatter(x=df['date'], y=df['fraud_percentage'], 
-                   name="Fraud %", line=dict(color='orange', dash='dash')),
-        secondary_y=True,
-    )
-    
-    # Add figure title
-    fig.update_layout(
-        title_text="Transaction and Fraud Trends",
-        height=500,
-    )
-    
-    # Set x-axis title
-    fig.update_xaxes(title_text="Date")
-    
-    # Set y-axes titles
-    fig.update_yaxes(title_text="Number of Transactions", secondary_y=False)
-    fig.update_yaxes(title_text="Fraud %", secondary_y=True)
-    
+
+def review_transaction(transaction_id, notes=None, verdict=None, reviewed=True):
+    """Record an analyst's decision. The synthetic ground truth is left untouched."""
+    if verdict not in (None, "fraud", "legitimate"):
+        raise ValueError("Unknown verdict.")
+    with db.connect() as conn:
+        changed = conn.execute(
+            "UPDATE transactions SET reviewed = ?, review_notes = ?, "
+            "analyst_verdict = COALESCE(?, analyst_verdict) WHERE transaction_id = ?",
+            (int(reviewed), (notes or "").strip() or None, verdict, transaction_id)).rowcount
+    if not changed:
+        raise ValueError(f"Transaction {transaction_id} does not exist.")
+
+
+def update_alert(alert_id, status, resolution=None, notes=None):
+    if status not in ALERT_STATUSES:
+        raise ValueError("Choose a status.")
+    resolution = resolution or None
+    if resolution not in [None, *RESOLUTIONS]:
+        raise ValueError("Unknown resolution.")
+    if status == "closed" and resolution is None:
+        raise ValueError("Choose a resolution before closing an alert.")
+    if status != "closed":
+        resolution = None
+    with db.connect() as conn:
+        row = conn.execute("SELECT transaction_id FROM alerts WHERE alert_id = ?",
+                           (int(alert_id),)).fetchone()
+        if row is None:
+            raise ValueError("That alert no longer exists.")
+        conn.execute(
+            "UPDATE alerts SET status = ?, resolution = ?, notes = ?, updated_at = datetime('now') "
+            "WHERE alert_id = ?", (status, resolution, (notes or "").strip() or None, int(alert_id)))
+        if resolution:
+            verdict = "fraud" if resolution == "confirmed_fraud" else "legitimate"
+            conn.execute("UPDATE transactions SET reviewed = 1, analyst_verdict = ? "
+                         "WHERE transaction_id = ?", (verdict, row[0]))
+
+
+def rules_table():
+    """Every rule with how often it fires and how it does on the test period."""
+    with db.connect() as conn:
+        rules = load_rules(conn)
+        features = load_features(conn)
+    test = features["split"] == "test"
+    rows = []
+    for rule in rules:
+        mask = rule_mask(features, rule["conditions"])
+        stats = precision_recall(mask[test], features.loc[test, "is_fraud"])
+        rows.append({**rule, "hits": int(mask.sum()), **stats})
+    return rows
+
+
+def breakdown(group):
+    if group not in GROUPS:
+        raise ValueError("Choose an analysis type.")
+    order = "name" if group in ("amount", "time") else "fraud_rate DESC"
+    return db.query_df(
+        f"SELECT {GROUPS[group]} AS name, COUNT(*) AS transactions, SUM(t.is_fraud) AS fraud, "
+        "100.0 * AVG(t.is_fraud) AS fraud_rate, AVG(t.final_risk_score) AS average_risk, "
+        "SUM(t.amount) AS total_amount "
+        f"FROM transactions t GROUP BY name ORDER BY {order}")
+
+
+def _style(fig, height=380):
+    fig.update_layout(template="plotly_white", height=height,
+                      margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", y=1.12))
     return fig
 
-def create_risk_distribution_chart():
-    """Create a histogram of risk scores"""
-    query = """
-    SELECT final_risk_score, is_fraud
-    FROM transactions
-    WHERE final_risk_score IS NOT NULL
-    """
-    
-    df = execute_query(query)
-    
-    fig = px.histogram(
-        df, 
-        x="final_risk_score", 
-        color="is_fraud",
-        color_discrete_map={0: "blue", 1: "red"},
-        labels={"final_risk_score": "Risk Score", "is_fraud": "Fraud"},
-        title="Distribution of Risk Scores",
-        barmode="overlay",
-        opacity=0.7,
-        nbins=20,
-        height=400,
-    )
-    
-    fig.update_layout(
-        xaxis_title="Risk Score",
-        yaxis_title="Number of Transactions",
-        legend_title="Is Fraud",
-    )
-    
-    return fig
 
-def create_rule_performance_chart():
-    """Create a chart showing rule performance"""
-    query = """
-    SELECT r.name, 
-           COUNT(a.alert_id) as total_alerts,
-           SUM(CASE WHEN t.is_fraud = 1 THEN 1 ELSE 0 END) as caught_fraud
-    FROM rules r
-    JOIN alerts a ON r.rule_id = a.rule_id
-    JOIN transactions t ON a.transaction_id = t.transaction_id
-    GROUP BY r.name
-    ORDER BY caught_fraud DESC
-    """
-    
-    df = execute_query(query)
-    
-    # Calculate precision
-    df['precision'] = (df['caught_fraud'] / df['total_alerts']) * 100
-    
-    fig = px.bar(
-        df,
-        y="name",
-        x="total_alerts",
-        color="precision",
-        orientation="h",
-        color_continuous_scale=px.colors.sequential.Viridis,
-        labels={
-            "name": "Rule Name",
-            "total_alerts": "Number of Alerts",
-            "precision": "Precision %"
-        },
-        title="Rule Performance",
-        height=500,
-    )
-    
-    fig.update_layout(
-        xaxis_title="Number of Alerts",
-        yaxis_title="Rule",
-        coloraxis_colorbar_title="Precision %",
-    )
-    
-    return fig
+def breakdown_chart(df, group):
+    if group == "time":
+        fig = go.Figure(go.Scatter(x=df["name"], y=df["fraud_rate"], line=dict(color=RED)))
+    else:
+        fig = go.Figure(go.Bar(x=df["name"], y=df["fraud_rate"], marker_color=BLUE))
+    fig.update_yaxes(title_text="Fraud rate %")
+    return _style(fig)
 
-def create_country_risk_map():
-    """Create a choropleth map of transaction risk by country"""
-    query = """
-    SELECT 
-        country, 
-        COUNT(*) as total_transactions,
-        AVG(final_risk_score) as avg_risk_score,
-        SUM(CASE WHEN is_fraud = 1 THEN 1 ELSE 0 END) as fraud_count
-    FROM transactions
-    GROUP BY country
-    """
-    
-    df = execute_query(query)
-    
-    # Calculate fraud rate
-    df['fraud_rate'] = (df['fraud_count'] / df['total_transactions']) * 100
-    
-    fig = px.choropleth(
-        df,
-        locations="country",
-        color="fraud_rate",
-        hover_name="country",
-        hover_data=["total_transactions", "avg_risk_score", "fraud_count"],
-        color_continuous_scale=px.colors.sequential.Plasma,
-        labels={
-            "fraud_rate": "Fraud Rate %",
-            "avg_risk_score": "Avg Risk Score",
-            "total_transactions": "Total Transactions",
-            "fraud_count": "Fraud Transactions"
-        },
-        title="Fraud Rate by Country",
-    )
-    
-    fig.update_layout(
-        height=500,
-        geo=dict(
-            showframe=False,
-            showcoastlines=True,
-        )
-    )
-    
-    return fig 
+
+def fraud_trend_chart():
+    df = breakdown("time")
+    fig = go.Figure()
+    fig.add_trace(go.Bar(x=df["name"], y=df["transactions"] - df["fraud"], name="Legitimate",
+                         marker_color=BLUE))
+    fig.add_trace(go.Bar(x=df["name"], y=df["fraud"], name="Fraud", marker_color=RED))
+    fig.update_layout(barmode="stack")
+    fig.update_yaxes(title_text="Transactions per day")
+    return _style(fig)
+
+
+def risk_distribution_chart():
+    df = db.query_df("SELECT final_risk_score, is_fraud FROM transactions")
+    fig = go.Figure()
+    for value, name, color in ((0, "Legitimate", BLUE), (1, "Fraud", RED)):
+        fig.add_trace(go.Histogram(x=df.loc[df["is_fraud"] == value, "final_risk_score"], name=name,
+                                   marker_color=color, opacity=0.7,
+                                   xbins=dict(start=0, end=1.0001, size=0.05)))
+    fig.update_layout(barmode="overlay")
+    fig.update_xaxes(title_text="Combined risk score")
+    fig.update_yaxes(title_text="Transactions (log scale)", type="log")
+    return _style(fig)
+
+
+def rule_performance_chart():
+    df = db.query_df(
+        "SELECT r.name, COUNT(*) AS hits, SUM(t.is_fraud) AS fraud FROM rule_hits h "
+        "JOIN rules r USING (rule_id) JOIN transactions t USING (transaction_id) "
+        "GROUP BY r.rule_id ORDER BY hits")
+    df["precision"] = 100 * df["fraud"] / df["hits"]
+    fig = px.bar(df, y="name", x="hits", color="precision", orientation="h",
+                 color_continuous_scale="Blues", range_color=(0, 100),
+                 labels={"name": "", "hits": "Transactions flagged", "precision": "Precision %"})
+    return _style(fig)
+
+
+def country_chart():
+    return breakdown_chart(breakdown("country"), "country")

@@ -1,319 +1,195 @@
-import pandas as pd
+"""Rules are data, not SQL.
+
+A rule is a list of conditions, all of which must hold:
+    [{"field": "amount", "op": ">=", "value": 1000}, ...]
+Fields and operators come from fixed lists and are applied with pandas, so nothing an
+analyst types is ever executed.
+"""
+import json
+import math
+import operator
+
 import numpy as np
-import sqlite3
-from datetime import datetime
-import os
-import sys
-from pathlib import Path
+import pandas as pd
 
-# Add project root to path
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import config
+from models.features import CATEGORICAL, FEATURES, LABELS
+from utils import db
 
-class RulesEngine:
-    def __init__(self):
-        self.rules = []
-        self.conn = None
-        self.cursor = None
-        
-    def connect_db(self):
-        """Connect to SQLite database"""
-        self.conn = sqlite3.connect("db/fraud_detection.db")
-        self.cursor = self.conn.cursor()
-        
-    def close_db(self):
-        """Close database connection"""
-        if self.conn:
-            self.conn.close()
-            self.conn = None
-            self.cursor = None
-    
-    def load_rules(self):
-        """Load rules from the database"""
-        if not self.conn:
-            self.connect_db()
-            
-        # Get active rules
-        self.cursor.execute(
-            "SELECT rule_id, name, description, query, risk_weight FROM rules WHERE is_active = 1"
-        )
-        
-        self.rules = [{
-            'rule_id': row[0],
-            'name': row[1],
-            'description': row[2],
-            'query': row[3],
-            'risk_weight': row[4]
-        } for row in self.cursor.fetchall()]
-        
-        print(f"Loaded {len(self.rules)} active rules")
-        
-        return self.rules
-    
-    def evaluate_transaction(self, transaction_id):
-        """
-        Evaluate a single transaction against all rules
-        Returns a list of triggered rules
-        """
-        if not self.conn:
-            self.connect_db()
-            
-        if not self.rules:
-            self.load_rules()
-        
-        triggered_rules = []
-        
-        for rule in self.rules:
-            # Execute the rule query with transaction_id parameter
-            modified_query = f"{rule['query']} AND t.transaction_id = ?"
-            
-            # Execute query
-            self.cursor.execute(modified_query, (transaction_id,))
-            results = self.cursor.fetchall()
-            
-            if results:
-                triggered_rules.append({
-                    'rule_id': rule['rule_id'],
-                    'name': rule['name'],
-                    'description': rule['description'],
-                    'risk_weight': rule['risk_weight']
-                })
-        
-        return triggered_rules
-    
-    def evaluate_all_transactions(self):
-        """
-        Evaluate all transactions against all rules
-        Update rule_score in the transactions table
-        Create alerts for triggered rules
-        """
-        if not self.conn:
-            self.connect_db()
-            
-        if not self.rules:
-            self.load_rules()
-        
-        print("Evaluating transactions against rules...")
-        
-        # Get all transaction IDs
-        self.cursor.execute("SELECT transaction_id FROM transactions")
-        transaction_ids = [row[0] for row in self.cursor.fetchall()]
-        
-        # Create dictionary to store rule scores
-        rule_scores = {}
-        total_alerts = 0
-        
-        # Process each transaction
-        for transaction_id in transaction_ids:
-            triggered_rules = []
-            
-            # Check each rule against the transaction
-            for rule in self.rules:
-                # Modify query to check for specific transaction
-                base_query = rule['query']
-                
-                # Determine the table alias used in the query
-                if "t1." in base_query:
-                    table_alias = "t1"
-                else:
-                    table_alias = "t"
-                
-                # Make sure query has a WHERE clause
-                if "WHERE" in base_query:
-                    # Add transaction_id condition
-                    parts = base_query.split("WHERE", 1)
-                    modified_query = f"{parts[0]} WHERE {parts[1]} AND {table_alias}.transaction_id = '{transaction_id}'"
-                else:
-                    modified_query = f"{base_query} WHERE {table_alias}.transaction_id = '{transaction_id}'"
-                
-                # Remove ORDER BY clause if present as it can cause issues with AND condition
-                if "ORDER BY" in modified_query:
-                    modified_query = modified_query.split("ORDER BY")[0]
-                
-                # Execute modified query
-                try:
-                    self.cursor.execute(modified_query)
-                    results = self.cursor.fetchall()
-                    
-                    if results:
-                        triggered_rules.append({
-                            'rule_id': rule['rule_id'],
-                            'risk_weight': rule['risk_weight']
-                        })
-                        
-                        # Create alert
-                        self.cursor.execute(
-                            """
-                            INSERT INTO alerts (transaction_id, rule_id, created_at, risk_score, status)
-                            VALUES (?, ?, datetime('now'), ?, 'open')
-                            """,
-                            (transaction_id, rule['rule_id'], rule['risk_weight'])
-                        )
-                        total_alerts += 1
-                except sqlite3.Error as e:
-                    print(f"Error executing rule {rule['name']} for transaction {transaction_id}: {e}")
-                    print(f"Query: {modified_query}")
-            
-            # Calculate rule score as sum of weights of triggered rules
-            if triggered_rules:
-                rule_score = min(1.0, sum(r['risk_weight'] for r in triggered_rules))
-                rule_scores[transaction_id] = rule_score
-        
-        # Update rule scores in database
-        for transaction_id, rule_score in rule_scores.items():
-            self.cursor.execute(
-                "UPDATE transactions SET rule_score = ? WHERE transaction_id = ?",
-                (rule_score, transaction_id)
-            )
-        
-        # Update final risk scores (combining ML and rule scores)
-        self.cursor.execute(
-            """
-            UPDATE transactions
-            SET final_risk_score = CASE
-                WHEN ml_score IS NULL THEN rule_score
-                WHEN rule_score IS NULL THEN ml_score
-                ELSE (ml_score + rule_score) / 2
-            END
-            WHERE ml_score IS NOT NULL OR rule_score IS NOT NULL
-            """
-        )
-        
-        self.conn.commit()
-        print(f"Updated rule scores for {len(rule_scores)} transactions")
-        print(f"Created {total_alerts} alerts")
-    
-    def get_rule_counts(self):
-        """Get count of alerts per rule"""
-        if not self.conn:
-            self.connect_db()
-        
-        self.cursor.execute(
-            """
-            SELECT r.rule_id, r.name, COUNT(a.alert_id) as alert_count
-            FROM rules r
-            LEFT JOIN alerts a ON r.rule_id = a.rule_id
-            GROUP BY r.rule_id, r.name
-            ORDER BY alert_count DESC
-            """
-        )
-        
-        return [{
-            'rule_id': row[0],
-            'name': row[1],
-            'alert_count': row[2]
-        } for row in self.cursor.fetchall()]
+NUMERIC_OPS = {">=": operator.ge, ">": operator.gt, "<=": operator.le, "<": operator.lt,
+               "==": operator.eq}
+CATEGORY_OPS = ["==", "!=", "in", "not in"]
+MAX_CONDITIONS = 4
 
-    def get_high_risk_transactions(self, threshold=0.7, limit=100):
-        """Get high-risk transactions based on final risk score"""
-        if not self.conn:
-            self.connect_db()
-        
-        self.cursor.execute(
-            """
-            SELECT t.transaction_id, t.user_id, t.timestamp, t.amount, 
-                   t.merchant_category, t.country, t.final_risk_score,
-                   t.is_fraud, COUNT(a.alert_id) as alert_count
-            FROM transactions t
-            LEFT JOIN alerts a ON t.transaction_id = a.transaction_id
-            WHERE t.final_risk_score >= ?
-            GROUP BY t.transaction_id
-            ORDER BY t.final_risk_score DESC, alert_count DESC
-            LIMIT ?
-            """,
-            (threshold, limit)
-        )
-        
-        columns = [col[0] for col in self.cursor.description]
-        return [dict(zip(columns, row)) for row in self.cursor.fetchall()]
-    
-    def get_alerts_by_transaction(self, transaction_id):
-        """Get all alerts for a specific transaction"""
-        if not self.conn:
-            self.connect_db()
-        
-        self.cursor.execute(
-            """
-            SELECT a.alert_id, r.name as rule_name, r.description, a.created_at, 
-                   a.risk_score, a.status
-            FROM alerts a
-            JOIN rules r ON a.rule_id = r.rule_id
-            WHERE a.transaction_id = ?
-            ORDER BY a.risk_score DESC
-            """,
-            (transaction_id,)
-        )
-        
-        columns = [col[0] for col in self.cursor.description]
-        return [dict(zip(columns, row)) for row in self.cursor.fetchall()]
+SEED_RULES = [
+    ("High amount", "Amount of 1000 or more", [("amount", ">=", 1000)], 0.5),
+    ("Spend spike", "Amount at least 4x the user's past average", [("amount_vs_user_avg", ">=", 4)], 0.6),
+    ("Foreign transaction", "Outside the user's home country", [("is_foreign", "==", 1)], 0.3),
+    ("New device", "Device never seen for this user", [("is_new_device", "==", 1)], 0.4),
+    ("Rapid succession", "Three or more transactions within an hour", [("tx_last_hour", ">=", 3)], 0.6),
+    ("High-risk merchant", "Gambling, crypto, money transfer or jewelry",
+     [("merchant_category", "in", ["gambling", "crypto", "money_transfer", "jewelry"])], 0.3),
+    ("Multiple countries", "Two or more countries within 24 hours", [("countries_last_24h", ">=", 2)], 0.5),
+    ("Unusual merchant", "Category the user has not used before", [("is_new_category", "==", 1)], 0.2),
+]
 
-    def update_alert_status(self, alert_id, status, resolution=None):
-        """Update the status of an alert"""
-        if not self.conn:
-            self.connect_db()
-        
-        if resolution:
-            self.cursor.execute(
-                """
-                UPDATE alerts
-                SET status = ?, resolution = ?
-                WHERE alert_id = ?
-                """,
-                (status, resolution, alert_id)
-            )
+
+def parse_conditions(conditions):
+    """Validate untrusted conditions and return them normalised. Raises ValueError."""
+    if not isinstance(conditions, list) or not 1 <= len(conditions) <= MAX_CONDITIONS:
+        raise ValueError(f"A rule needs between 1 and {MAX_CONDITIONS} conditions.")
+    clean = []
+    for condition in conditions:
+        if not isinstance(condition, dict):
+            raise ValueError("Each condition needs a field, an operator and a value.")
+        field, op, value = condition.get("field"), condition.get("op"), condition.get("value")
+        if field not in FEATURES:
+            raise ValueError(f"Unknown field: {field!r}")
+        if value is None or (isinstance(value, str) and not value.strip()):
+            raise ValueError(f"{LABELS[field]}: a value is required.")
+        if field in CATEGORICAL:
+            if op not in CATEGORY_OPS:
+                raise ValueError(f"{LABELS[field]}: use one of {', '.join(CATEGORY_OPS)}.")
+            items = value if isinstance(value, list) else str(value).split(",")
+            items = [str(v).strip() for v in items if str(v).strip()]
+            if not items or (op in ("==", "!=") and len(items) != 1):
+                raise ValueError(f"{LABELS[field]}: give one value, or use 'in' for a list.")
+            value = items if op in ("in", "not in") else items[0]
         else:
-            self.cursor.execute(
-                """
-                UPDATE alerts
-                SET status = ?
-                WHERE alert_id = ?
-                """,
-                (status, alert_id)
-            )
-        
-        self.conn.commit()
-        return True
-    
-    def update_transaction_review(self, transaction_id, reviewed=True, notes=None):
-        """Mark a transaction as reviewed"""
-        if not self.conn:
-            self.connect_db()
-        
-        self.cursor.execute(
-            """
-            UPDATE transactions
-            SET reviewed = ?, review_notes = ?
-            WHERE transaction_id = ?
-            """,
-            (1 if reviewed else 0, notes, transaction_id)
-        )
-        
-        self.conn.commit()
-        return True
+            if op not in NUMERIC_OPS:
+                raise ValueError(f"{LABELS[field]}: use one of {', '.join(NUMERIC_OPS)}.")
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"{LABELS[field]}: {value!r} is not a number.") from None
+            if not math.isfinite(value):
+                raise ValueError(f"{LABELS[field]}: the value must be finite.")
+            value = int(value) if value == int(value) else value
+        clean.append({"field": field, "op": op, "value": value})
+    return clean
 
-def run_rules_engine():
-    """Run the rules engine to evaluate all transactions"""
-    engine = RulesEngine()
-    engine.connect_db()
-    engine.load_rules()
-    
-    # Evaluate transactions against rules
-    engine.evaluate_all_transactions()
-    
-    # Print results
-    rule_counts = engine.get_rule_counts()
-    print("\nRule Alert Counts:")
-    for rule in rule_counts:
-        print(f"{rule['name']}: {rule['alert_count']} alerts")
-        
-    # Get high risk transactions
-    high_risk = engine.get_high_risk_transactions(threshold=0.7, limit=10)
-    print(f"\nFound {len(high_risk)} high-risk transactions (score >= 0.7):")
-    for tx in high_risk[:5]:  # Show top 5
-        print(f"Transaction {tx['transaction_id']}: Risk Score {tx['final_risk_score']:.2f}, " +
-              f"Amount: ${tx['amount']}, Country: {tx['country']}")
-    
-    engine.close_db()
-    return engine
 
-if __name__ == "__main__":
-    run_rules_engine() 
+def describe(conditions):
+    text = []
+    for c in conditions:
+        value = ", ".join(c["value"]) if isinstance(c["value"], list) else c["value"]
+        text.append(f"{c['field']} {c['op']} {value}")
+    return " AND ".join(text)
+
+
+def rule_mask(features: pd.DataFrame, conditions) -> np.ndarray:
+    """Boolean array: which rows satisfy every condition."""
+    mask = np.ones(len(features), dtype=bool)
+    for c in parse_conditions(conditions):
+        column, op, value = features[c["field"]], c["op"], c["value"]
+        if c["field"] in CATEGORICAL:
+            hit = column.isin(value if isinstance(value, list) else [value])
+            hit = ~hit if op in ("!=", "not in") else hit
+        else:
+            hit = NUMERIC_OPS[op](column, value)
+        mask &= np.asarray(hit, dtype=bool)
+    return mask
+
+
+def rule_score(weights) -> float:
+    """Noisy-OR: each extra rule raises the score, which stays within [0, 1]."""
+    return float(1 - np.prod([1 - w for w in weights]))
+
+
+def combine_scores(ml_score, rules_score):
+    """Rules can only raise the model's score. Works on floats and arrays."""
+    return 1 - (1 - ml_score) * (1 - config.RULE_INFLUENCE * rules_score)
+
+
+def load_rules(conn, active_only=False):
+    sql = ("SELECT rule_id, name, description, conditions, risk_weight, is_active, source "
+           "FROM rules" + (" WHERE is_active = 1" if active_only else "") + " ORDER BY rule_id")
+    columns = ["rule_id", "name", "description", "conditions", "risk_weight", "is_active", "source"]
+    rules = [dict(zip(columns, row)) for row in conn.execute(sql)]
+    for rule in rules:
+        rule["conditions"] = json.loads(rule["conditions"])
+    return rules
+
+
+def load_features(conn) -> pd.DataFrame:
+    return pd.read_sql_query(
+        "SELECT f.*, t.is_fraud, t.split, t.ml_score FROM features f "
+        "JOIN transactions t USING (transaction_id) ORDER BY f.transaction_id", conn)
+
+
+def rescore(conn):
+    """Recompute rule hits, scores and alerts for every transaction. Safe to run repeatedly."""
+    df = load_features(conn)
+    threshold = float(conn.execute("SELECT value FROM meta WHERE key='alert_threshold'").fetchone()[0])
+    not_firing = np.ones(len(df))
+    hits = []
+    for rule in load_rules(conn, active_only=True):
+        mask = rule_mask(df, rule["conditions"])
+        not_firing[mask] *= 1 - rule["risk_weight"]
+        hits.extend((tid, rule["rule_id"]) for tid in df.loc[mask, "transaction_id"])
+    scores = 1 - not_firing
+    final = combine_scores(df["ml_score"].to_numpy(), scores)
+
+    conn.execute("DELETE FROM rule_hits")
+    conn.executemany("INSERT INTO rule_hits VALUES (?, ?)", hits)
+    conn.executemany(
+        "UPDATE transactions SET rule_score = ?, final_risk_score = ? WHERE transaction_id = ?",
+        zip(scores.tolist(), final.tolist(), df["transaction_id"]))
+    # Existing alerts keep their status and notes; only the score is refreshed.
+    conn.executemany(
+        "INSERT INTO alerts (transaction_id, risk_score, created_at) VALUES (?, ?, datetime('now')) "
+        "ON CONFLICT(transaction_id) DO UPDATE SET risk_score = excluded.risk_score",
+        [(t, float(s)) for t, s in zip(df["transaction_id"], final) if s >= threshold])
+    # Drop alerts that fell below the threshold unless an analyst has worked on them.
+    conn.execute(
+        "DELETE FROM alerts WHERE status = 'open' AND notes IS NULL AND transaction_id IN "
+        "(SELECT transaction_id FROM transactions WHERE final_risk_score < ?)", (threshold,))
+
+
+def save_rule(rule_id, name, description, conditions, risk_weight, is_active, source="analyst"):
+    """Create (rule_id None) or update a rule, then rescore. Returns the rule id."""
+    name = (name or "").strip()
+    if not name:
+        raise ValueError("Give the rule a name.")
+    conditions = parse_conditions(conditions)
+    try:
+        risk_weight = float(risk_weight)
+    except (TypeError, ValueError):
+        raise ValueError("Weight must be a number between 0 and 1.") from None
+    if not 0 <= risk_weight <= 1:
+        raise ValueError("Weight must be a number between 0 and 1.")
+    description = (description or "").strip()
+    with db.connect() as conn:
+        old = conn.execute("SELECT description, conditions FROM rules WHERE rule_id = ?",
+                           (rule_id,)).fetchone()
+        # An untouched description would go on explaining the conditions it used to have.
+        if old and description == old[0] and conditions != json.loads(old[1]):
+            description = ""
+        values = (name, description or describe(conditions), json.dumps(conditions), risk_weight,
+                  int(bool(is_active)))
+        clash = conn.execute("SELECT rule_id FROM rules WHERE name = ?", (name,)).fetchone()
+        if clash and clash[0] != rule_id:
+            raise ValueError(f"A rule named {name!r} already exists.")
+        if rule_id is None:
+            rule_id = conn.execute(
+                "INSERT INTO rules (name, description, conditions, risk_weight, is_active, source, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+                values + (source,)).lastrowid
+        else:
+            changed = conn.execute(
+                "UPDATE rules SET name=?, description=?, conditions=?, risk_weight=?, is_active=? "
+                "WHERE rule_id=?", values + (rule_id,)).rowcount
+            if not changed:
+                raise ValueError("That rule no longer exists.")
+        rescore(conn)
+    return rule_id
+
+
+def precision_recall(flagged, labels):
+    flagged, labels = np.asarray(flagged, bool), np.asarray(labels, bool)
+    true_positive = int((flagged & labels).sum())
+    return {
+        "flagged": int(flagged.sum()),
+        "precision": true_positive / flagged.sum() if flagged.any() else 0.0,
+        "recall": true_positive / labels.sum() if labels.any() else 0.0,
+    }
